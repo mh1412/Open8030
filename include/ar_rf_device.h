@@ -507,3 +507,5 @@ int ar_rf_set_link_profiles(const struct ar_link_profiles *profiles);
  * no bar); none, a read. reply: the profile in use and how many there are. */
 int ar_rf_host_link_profile(const uint8_t *payload, size_t length, uint8_t reply[2]);
 #endif
+
+int ar_rf_listener_state(uint32_t output[8]);
