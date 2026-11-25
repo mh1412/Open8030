@@ -1,0 +1,384 @@
+--- a/include/ar_dev_mcs.h
++++ b/include/ar_dev_mcs.h
+@@ -45,6 +45,8 @@
+ 	/* Open8030: the host's ceiling, internal MCS (0: none) - no row above it,
+ 	 * and down from one at once. */
+ 	uint8_t ceiling;
++	/* Experimental: enabled only by the 40 MHz short-frame integration. */
++	uint8_t high_rate_mode;
+ 	/* Open8030: the share of errored frames on the row in use, counted over
+ 	 * AR_DEV_MCS_RATE_FRAMES; a row that loses more than AR_DEV_MCS_RATE_ERRORS
+ 	 * of them is left and not taken again for blocked_hold_ms. */
+--- a/include/ar_frame.h
++++ b/include/ar_frame.h
+@@ -9,11 +9,16 @@
+ #ifdef AR_ROLE_AP
+ /* An air unit's host writes the stream in SDIO frames of up to twenty
+  * blocks (10240 bytes), as the stock air daemon does. */
+-#define AR_MAX_PAYLOAD 10240u
++#define AR_MAX_PAYLOAD 16384u
+ #else
+-#define AR_MAX_PAYLOAD 4096u
++#define AR_MAX_PAYLOAD 16384u
+ #endif
+ #define AR_MAX_FRAME (AR_MAX_PAYLOAD + AR_OVERHEAD)
++#ifdef AR_ROLE_AP
++#define AR_MAX_INPUT_PAYLOAD AR_MAX_PAYLOAD
++#else
++#define AR_MAX_INPUT_PAYLOAD 4096u
++#endif
+ #define AR_REQ_HELLO UINT32_C(0xff000000)
+ #define AR_REQ_RESET UINT32_C(0xff000001)
+ #define AR_REQ_HEARTBEAT UINT32_C(0xff000002)
+@@ -92,7 +97,7 @@
+ };
+ 
+ struct ar_parser {
+-	uint8_t bytes[AR_MAX_FRAME];
++	uint8_t bytes[AR_MAX_INPUT_PAYLOAD + AR_OVERHEAD];
+ 	size_t used;
+ 	uint32_t rejected;
+ };
+--- a/include/ar_rf_device.h
++++ b/include/ar_rf_device.h
+@@ -36,6 +36,7 @@
+ 	uint32_t sync_mmio, reserved[4], observed_counts[25], unknown_headers, padding[6];
+ 	/* Appended to preserve the existing 256-byte diagnostic prefix. */
+ 	uint32_t reset_deferred, reset_pending;
++	uint32_t trace_magic, rate_frames, rate_errors, rate_downs, blocked_row, blocked_until_ms, blocked_hold_ms;
+ };
+ const struct ar_rf_mcs_info *ar_rf_mcs_information(void);
+ /* Host requests for the DEV link: SET 36 MCS row, SET 22 bandwidth,
+--- a/include/ar_sdio_device.h
++++ b/include/ar_sdio_device.h
+@@ -6,11 +6,20 @@
+ 
+ #define AR_SDIO_BLOCK 512u
+ #ifdef AR_ROLE_AP
+-#define AR_SDIO_BUFFER_SIZE 10752u   /* a 10240-byte payload and its framing */
++#define AR_SDIO_RX_BUFFER_SIZE 16896u
+ #else
+-#define AR_SDIO_BUFFER_SIZE 4608u
++#define AR_SDIO_RX_BUFFER_SIZE 4608u
+ #endif
++#ifdef AR_ROLE_AP
++#define AR_SDIO_BUFFER_SIZE 16896u   /* a 10240-byte payload and its framing */
++#else
++#define AR_SDIO_BUFFER_SIZE 16896u
++#endif
++#ifdef AR_ROLE_AP
+ #define AR_SDIO_TX_DEPTH 4u
++#else
++#define AR_SDIO_TX_DEPTH 3u
++#endif
+ struct ar_sdio_stats {
+ 	uint32_t polls, host_enabled, rx_packets, tx_packets, errors, invalid_rx;
+ 	uint32_t tx_backpressure, tx_queue_high_water;
+--- a/include/ar_socket_rx.h
++++ b/include/ar_socket_rx.h
+@@ -14,7 +14,7 @@
+ #define AR_SOCKET_TX_CAPACITY 32768u
+ #define AR_SOCKET_TX_PENDING 5u
+ #else
+-#define AR_SOCKET_RX_CAPACITY 56320u
++#define AR_SOCKET_RX_CAPACITY 163840u
+ #define AR_SOCKET_TX_CAPACITY 4096u
+ #define AR_SOCKET_TX_PENDING 2u
+ #endif
+@@ -28,8 +28,13 @@
+ #define AR_SOCKET_SMALL_RX_CAPACITY 8192u
+ #define AR_SOCKET_SMALL_TX_CAPACITY 4096u
+ #define AR_SOCKET_SMALL_TX_PENDING 2u
++#ifdef AR_ROLE_AP
++#define AR_SOCKET_WRITE_PAYLOAD AR_MAX_PAYLOAD
++#else
++#define AR_SOCKET_WRITE_PAYLOAD 4096u
++#endif
+ struct ar_socket_write {
+-	uint8_t bytes[AR_MAX_PAYLOAD - 8];
++	uint8_t bytes[AR_SOCKET_WRITE_PAYLOAD - 8];
+ 	uint64_t position;
+ 	uint32_t length, copied;
+ 	uint8_t active, cancelled;
+--- a/include/ar_transport_storage.h
++++ b/include/ar_transport_storage.h
+@@ -9,7 +9,7 @@
+  * Controller metadata and USB endpoint-zero buffers remain independent. */
+ union ar_transport_storage {
+ 	struct {
+-		uint8_t receive[AR_SDIO_BUFFER_SIZE];
++		uint8_t receive[AR_SDIO_RX_BUFFER_SIZE];
+ 		uint8_t transmit[AR_SDIO_TX_DEPTH][AR_SDIO_BUFFER_SIZE];
+ 	} sdio;
+ 	struct {
+--- a/src/dev_mcs.c
++++ b/src/dev_mcs.c
+@@ -154,7 +154,7 @@
+ 	if (ctx->pending) { ctx->rate_frames = ctx->rate_errors = 0; }
+ 	else { ctx->rate_frames++; ctx->rate_errors += !!errors; }
+ 	if (ctx->config.automatic && ctx->rate_frames >= AR_DEV_MCS_RATE_FRAMES) {
+-		const unsigned failed = ctx->current && ctx->rate_errors > AR_DEV_MCS_RATE_ERRORS;
++		const unsigned failed = ctx->current && ctx->rate_errors > (ctx->high_rate_mode && ctx->config.rows[ctx->current].mcs == 15 ? 16 : AR_DEV_MCS_RATE_ERRORS);
+ 		ctx->rate_frames = ctx->rate_errors = 0;
+ 		if (failed) {
+ 			const uint32_t again = now_ms - ctx->blocked_until_ms;
+@@ -194,7 +194,9 @@
+ 		unsigned up = next ? next->errors_up : 0;
+ 		unsigned down = ctx->current ? current->errors_down : 255;
+ 		direction = bad <= up ? 1 : bad < down ? 0 : -1;
+-		if (ctx->current && current->consecutive_down > 0 && recent >= (unsigned)current->consecutive_down) {
++		unsigned consecutive = current->consecutive_down > 0 ? (unsigned)current->consecutive_down : 0;
++        if (ctx->high_rate_mode && current->mcs == 15 && consecutive == 2) consecutive = 3;
++        if (ctx->current && consecutive && recent >= consecutive) {
+ 			direction = -1; forced = 1;
+ 		}
+ 	}
+--- a/src/frame.c
++++ b/src/frame.c
+@@ -65,7 +65,7 @@
+ 		}
+ 		if (parser->used < AR_HEADER_SIZE) { return; }
+ 		uint32_t length = get_le32(parser->bytes + 1);
+-		if (length > AR_MAX_PAYLOAD || header_check(parser->bytes) != parser->bytes[17]) {
++		if (length > AR_MAX_INPUT_PAYLOAD || header_check(parser->bytes) != parser->bytes[17]) {
+ 			parser->rejected++; discard(parser, 1); continue;
+ 		}
+ 		if (parser->used < length + AR_OVERHEAD) { return; }
+--- a/src/main.c
++++ b/src/main.c
+@@ -22,6 +22,14 @@
+ 	uint32_t high_water, largest_feed, drop_calls, last_drop_bytes;
+ 	uint32_t tx_room, active_ticks, last_ticks, max_ticks, tx_packets, rx_packets;
+ } socket_flow[AR_SOCKET_RX_PORTS];
++/* RAM-only first-overflow trace; read after traffic to avoid polling effects. */
++static uint32_t iso_drop_count;
++static uint32_t iso_drops[32][12];
++static uint64_t iso_ticks(void) {
++ volatile uint32_t *p=(volatile uint32_t *)0xe000bff8u;
++ uint32_t h,l,h2; do {h=p[1];l=p[0];h2=p[1];}while(h!=h2);
++ return ((uint64_t)h<<32)|l;
++}
+ /* Bounded diagnostic record of real host commands during stack integration. */
+ static struct {
+ 	uint32_t count, overflow, event_drops, reserved;
+@@ -56,9 +64,11 @@
+ 	(void)context;
+ 	ar_socket_tx_commit(&sockets, port, length);
+ }
++static int synth_owns_video(void);
+ static void received_payload(unsigned slot, unsigned port, const uint8_t *data, size_t length, void *context)
+ {
+ 	(void)context;
++	if(port==4 && synth_owns_video()) return; /* isolate generated video while RF still runs */
+ 	ar_telemetry_receive(&telemetry, slot, port, data, length);
+ 	size_t accepted = ar_socket_rx_feed(&sockets, slot, port, data, length);
+ 	if (slot || !port || port > AR_SOCKET_RX_PORTS) { return; }
+@@ -75,6 +85,10 @@
+ 		socket_flow[i].max_ticks = stats->tx_max_ticks;
+ 		socket_flow[i].tx_packets = stats->tx_packets;
+ 		socket_flow[i].rx_packets = stats->rx_packets;
++        if (i==3) {
++          uint64_t t=iso_ticks(); uint32_t j=iso_drop_count++;
++          if(j<32){ uint32_t v[12]={(uint32_t)t,(uint32_t)(t>>32),sockets.ports[i].offered,sockets.ports[i].used,sockets.ports[i].dropped,ar_sdio_tx_room(),ar_sdio_active_ticks(),stats->tx_last_ticks,stats->tx_packets,stats->rx_packets,j,(uint32_t)(length-accepted)};memcpy(iso_drops[j],v,sizeof v); }
++        }
+ 	}
+ }
+ _Static_assert(sizeof(struct ar_rf_rx_info) <= AR_MAX_PAYLOAD, "RF diagnostics must fit one response");
+@@ -89,7 +103,7 @@
+ 	if (bus) { bus->record_fault(reason, cause, pc, value); }
+ 	for (;;) { arch_nop(); }
+ }
+-static uint8_t transformed[AR_MAX_PAYLOAD];
++static uint8_t transformed[AR_MAX_INPUT_PAYLOAD];
+ static uint32_t observed_unary(uint32_t input)
+ {
+ 	/* Observed register-only instruction in socket key construction. Its
+@@ -144,10 +158,20 @@
+ 
+ #endif
+ 
++#ifdef CONFIG_SOC_AR8030_BRINGUP
++#include "synthetic_rx.h"
++#endif
++
+ static void receive(const struct ar_frame *frame, void *context)
+ {
+ 	(void)context;
+ #ifdef CONFIG_SOC_AR8030_BRINGUP
++	if(frame->reqid==SYN_CONFIG || frame->reqid==SYN_STATUS) {
++        int status=frame->status ? -22 : frame->reqid==SYN_CONFIG ? synth_config(frame->payload,frame->length) : frame->length ? -22 : 0;
++        synth.last_used=sockets.ports[3].used;
++        struct ar_frame r={.reqid=frame->reqid,.msgid=frame->msgid,.status=status,.payload=(const uint8_t *)&synth,.length=sizeof synth};
++        size_t n=ar_encode(reply,sizeof reply,&r); (void)bus->send(reply,n); return;
++    }
+ 	struct ar_frame socket_response;
+ 	uint32_t diagnostic_reqid = ar_diagnostic_request_id(frame->reqid);
+ 	if (diagnostic_reqid == AR_REQ_TELEMETRY_INFO) {
+@@ -160,6 +184,13 @@
+ 		size_t size = ar_encode(reply, sizeof reply, &response);
+ 		(void)bus->send(reply, size); return;
+ 	}
++	if ((diagnostic_reqid==0x0c5aff02u || diagnostic_reqid==0x0c5aff03u) && !frame->status && !frame->length) {
++        if(diagnostic_reqid==0x0c5aff03u){iso_drop_count=0;memset(iso_drops,0,sizeof iso_drops);}
++        uint64_t t=iso_ticks();uint32_t h[4]={(uint32_t)t,(uint32_t)(t>>32),iso_drop_count,32};
++        memcpy(transformed,h,sizeof h);memcpy(transformed+sizeof h,iso_drops,sizeof iso_drops);
++        struct ar_frame response={.reqid=frame->reqid,.msgid=frame->msgid,.payload=transformed,.length=sizeof h+sizeof iso_drops};
++        size_t n=ar_encode(reply,sizeof reply,&response);(void)bus->send(reply,n);return;
++    }
+ 	if (diagnostic_reqid == AR_REQ_SOCKET_FLOW_INFO && !frame->status && !frame->length) {
+ 		/* Version, live SDIO state, cumulative transport stats, then four
+ 		 * port records. Drop snapshots are lifetime diagnostics, not events. */
+@@ -777,6 +808,7 @@
+ 			ar_rf_note_host_stage(1, (fed - stage) / 40); stage = fed;
+ 		}
+ 		else { arch_nop(); }
++		synth_poll();
+ 		ar_socket_tx_service(&sockets);
+ 		ar_socket_close_service(&sockets);
+ 		ar_rf_note_host_stage(2, (*(volatile uint32_t *)0xe000bff8u - stage) / 40);
+--- a/src/rf_device.c
++++ b/src/rf_device.c
+@@ -545,7 +545,11 @@
+ #endif
+ const struct ar_rf_mcs_info *ar_rf_mcs_information(void)
+ {
+-	mcs_info.samples = dev_mcs.samples; mcs_info.requests = dev_mcs.requests;
++	mcs_info.trace_magic = 0x4d435354;
++ mcs_info.rate_frames = dev_mcs.rate_frames; mcs_info.rate_errors = dev_mcs.rate_errors;
++ mcs_info.rate_downs = dev_mcs.rate_downs; mcs_info.blocked_row = dev_mcs.blocked;
++ mcs_info.blocked_until_ms = dev_mcs.blocked_until_ms; mcs_info.blocked_hold_ms = dev_mcs.blocked_hold_ms;
++ mcs_info.samples = dev_mcs.samples; mcs_info.requests = dev_mcs.requests;
+ 	mcs_info.acknowledgements = dev_mcs.acknowledgements; mcs_info.unsolicited = dev_mcs.unsolicited;
+ 	mcs_info.timeouts = dev_mcs.timeouts; mcs_info.advertisements = dev_mcs.advertisements;
+ 	mcs_info.cancellations = dev_mcs.cancellations;
+@@ -2481,7 +2485,11 @@
+ 			 * Resume with eight fresh samples after the width settling time. */
+ 			dev_mcs.ready = dev_mcs.index = dev_mcs.direction = 0;
+ 		} else {
+-			dev_mcs_apply(ar_dev_mcs_sample(dev_mcs_context(), now_ms, policy_snr, policy_errors));
++			struct ar_dev_mcs *policy = dev_mcs_context();
++#ifdef AR_NO_CEILING_40
++            policy->high_rate_mode = bw_code == 5 && frame_mode == 2;
++#endif
++            dev_mcs_apply(ar_dev_mcs_sample(policy, now_ms, policy_snr, policy_errors));
+ 			/* The air unit's power, from the same record. A busy control
+ 			 * slot (an MCS request, a hop, a frame switch): the next record
+ 			 * asks again. */
+--- a/src/sdio_device.c
++++ b/src/sdio_device.c
+@@ -97,9 +97,9 @@
+ {
+ 	if (!ready || rx_armed || rx_borrowed || tx_count == AR_SDIO_TX_DEPTH) { return; }
+ 	barrier();
+-	ar_cache_flush(receive_buffer, AR_SDIO_BUFFER_SIZE);
++	ar_cache_flush(receive_buffer, AR_SDIO_RX_BUFFER_SIZE);
+ 	write32(SDIO_BASE + RX_ADDR, pointer(receive_buffer));
+-	control_byte(SDIO_BASE + RX_BLOCKS, AR_SDIO_BUFFER_SIZE / AR_SDIO_BLOCK);
++	control_byte(SDIO_BASE + RX_BLOCKS, AR_SDIO_RX_BUFFER_SIZE / AR_SDIO_BLOCK);
+ 	barrier();
+ 	rx_armed = 1;
+ }
+@@ -276,7 +276,7 @@
+ 		size_t length = read32(SDIO_BASE + RX_LENGTH) & 0xffff;
+ 		if (!(events & (8 | 16)) && length && length <= sizeof receive_buffer &&
+ 		    read32(SDIO_BASE + RX_ADDR) == pointer(receive_buffer)) {
+-			ar_cache_invalidate(receive_buffer, AR_SDIO_BUFFER_SIZE);
++			ar_cache_invalidate(receive_buffer, AR_SDIO_RX_BUFFER_SIZE);
+ 			*data = receive_buffer;
+ 			rx_borrowed = 1;
+ 			stats.rx_packets++;
+--- a/src/socket_rx.c
++++ b/src/socket_rx.c
+@@ -26,7 +26,7 @@
+ {
+ 	if (!state->flags) { response->status = -260; return; }
+ 	if (!(state->flags & 2)) { response->status = -261; return; }
+-	if (request->length < 8 || request->length > AR_MAX_PAYLOAD) {
++	if (request->length < 8 || request->length > AR_SOCKET_WRITE_PAYLOAD) {
+ 		response->status = AR_STATUS_INVALID; return;
+ 	}
+ 	uint64_t position = le64(request->payload);
+--- /dev/null
++++ b/src/synthetic_rx.h
+@@ -0,0 +1,58 @@
++/* Temporary RAM-only receive-path diagnostic; never enabled in normal images. */
++#define SYN_CONFIG 0x0c5aff00u
++#define SYN_STATUS 0x0c5aff01u
++static struct {
++ uint32_t version, active, rate, period, duration, records, offered, accepted;
++ uint32_t high_water, max_late_us, max_burst_us, last_used;
++ uint32_t drop_room, drop_active_us, drop_last_us, drop_max_us;
++} synth;
++static uint8_t synth_record[1024];
++static uint32_t synth_next, synth_last, synth_elapsed, synth_ms_remainder;
++static uint64_t synth_credit;
++#ifndef SYNTH_NATIVE_TEST
++static uint32_t synth_ticks(void) { return *(volatile uint32_t *)0xe000bff8u; }
++#endif
++static int synth_config(const uint8_t *p, size_t len)
++{
++ uint32_t c[4];
++ if (len != sizeof c) return -22;
++ memcpy(c,p,sizeof c);
++ if (c[0] && (c[0]>100000 || c[1]<250 || c[1]>40000 || !c[2] || c[2]>60000 || (uint64_t)c[0]*c[1]>2097152000ull)) return -22;
++ memset(&synth,0,sizeof synth); synth.version=1;
++ synth.rate=c[0]; synth.period=c[1]; synth.duration=c[2]; synth.active=!!c[0];
++ memcpy(synth_record,"SYN8030!",8);
++ uint32_t v=c[3]?c[3]:1;
++ for(unsigned i=12;i<sizeof synth_record;i++) { v^=v<<13;v^=v>>17;v^=v<<5;synth_record[i]=v; }
++ synth_last=synth_ticks(); synth_next=synth_last+c[1]*40;
++ synth_elapsed=synth_ms_remainder=0; synth_credit=0;
++ return 0;
++}
++static void synth_poll(void)
++{
++ if(!synth.active) return;
++ uint32_t now=synth_ticks(),dt=now-synth_last; synth_last=now;
++ synth_ms_remainder+=dt; synth_elapsed+=synth_ms_remainder/40000; synth_ms_remainder%=40000;
++ if(synth_elapsed>=synth.duration) { synth.active=0; return; }
++ if((int32_t)(now-synth_next)<0) return;
++ uint32_t late=(now-synth_next)/40;
++ if(late>synth.max_late_us) synth.max_late_us=late;
++ /* Do not replay missed periods as one artificial mega-burst: record lateness. */
++ synth_next+=synth.period*40;
++ if((int32_t)(now-synth_next)>=0)synth_next=now+synth.period*40;
++ synth_credit+=(uint64_t)synth.rate*synth.period;
++ while(synth_credit>=8192000ull) {
++  synth_credit-=8192000ull;
++  memcpy(synth_record+8,&synth.records,4); synth.records++;
++  size_t n=ar_socket_rx_feed(&sockets,0,4,synth_record,sizeof synth_record);
++  synth.offered+=sizeof synth_record;synth.accepted+=n;
++  if(sockets.ports[3].used>synth.high_water)synth.high_water=sockets.ports[3].used;
++  if(n<sizeof synth_record) {
++   const struct ar_sdio_stats *st=ar_sdio_statistics();
++   synth.drop_room=ar_sdio_tx_room();synth.drop_active_us=ar_sdio_active_ticks()/40;
++   synth.drop_last_us=st->tx_last_ticks/40;synth.drop_max_us=st->tx_max_ticks/40;
++  }
++ }
++ uint32_t spent=(synth_ticks()-now)/40;if(spent>synth.max_burst_us)synth.max_burst_us=spent;
++}
++
++static int synth_owns_video(void) { return synth.rate != 0; }
+--- a/src/transport.c
++++ b/src/transport.c
+@@ -15,7 +15,11 @@
+ 	.block           = AR_SDIO_BLOCK,
+ 	/* Four blocks amortize host descriptor overhead during video bursts.
+ 	 * RF is polled between copying, framing and submitting each packet. */
++#ifdef AR_ROLE_AP
+ 	.chunk           = 4 * AR_SDIO_BLOCK - AR_OVERHEAD,
++#else
++	.chunk           = 32 * AR_SDIO_BLOCK - AR_OVERHEAD,
++#endif
+ };
+ 
+ static const struct ar_transport usb_transport = {
+@@ -29,7 +33,7 @@
+ 	.block           = 512u,
+ 	/* The host reads 8 KiB bulk URBs; a 1 KiB frame per loop pass drained
+ 	 * only ~5 Mbit/s and the socket ring dropped the rest at 20 MHz. */
+-	.chunk           = AR_MAX_PAYLOAD,
++	.chunk           = AR_USB_BUFFER_SIZE - AR_OVERHEAD,
+ 	.init_after_boot = 1,
+ };
+ 
