@@ -1,11 +1,24 @@
 # Open8030
 
-Open-source radio firmware for **AR8030-based video receivers (VRX)**, built on
-Zephyr, with potential support for AR8030-based transmitters (VTX).
+Open-source radio firmware for **AR8030-based video transmitters (VTX) and
+receivers (VRX)**, built on Zephyr. Both transmitter (AP) and receiver (DEV)
+roles have been validated on hardware, including live video transmission.
 
-**Tested on** the Ascent VRX as the receiver, with matched 18.21.10 inputs, and,
-in the AP role, on two SDIO air units. Other boards may need different
-profiles and loading procedures. See [status and remaining work](docs/status.md).
+Hardware testing includes Ascent air units and the Ascent VRX, plus BETAFPV P1
+Air and P1 goggles through fpvOS integration. Each device needs its matching
+board profile, host configuration and loading procedure; a working profile does
+not make images interchangeable. P1 Air also requires the transport integration
+noted below.
+
+[Receive-only spectator mode](docs/spectator.md) has been tested with an Ascent
+VRX watching a P1 Air stream alongside P1 goggles acting as the normal receiver,
+including late joining and following channel and bandwidth changes. This needs
+compatible host software; Open8030 handles the radio, while camera, codec and
+display handling remain on the host.
+
+Validation is specific to the tested firmware and integration, not every board
+profile or release. See [status and remaining work](docs/status.md) for release
+coverage and limitations.
 
 ## Run the prebuilt firmware
 
