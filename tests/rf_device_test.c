@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Synthetic peripheral behavior: real RF acceptance still requires hardware. */
+#include "ar_pwr_auto.h"
 #include "ar_rf_device.h"
+#include "ar_link_policy.h"
 #include "ar_mac.h"
 #include <assert.h>
 #include <stdio.h>
@@ -32,11 +34,13 @@ static uint8_t event_data[32][4];
 static unsigned last_event_id = 255, channel_events, bandwidth_events;
 static uint8_t last_event[4], channel_event[4], bandwidth_event[4];
 static unsigned distance_events; static uint8_t distance_event[4];
+static unsigned power_events; static uint8_t power_event[4];
 static void receive_event(unsigned id, const uint8_t *data, size_t length, void *context)
 {
 	/* Link (0, 3 bytes) and MCS (1); Open8030 also publishes channel (2) and
 	 * bandwidth (12) changes, 4 bytes each. */
-	assert(context == event_data && (id < 2 || id == 2 || id == 12 || id == 15) && length == (id ? 4u : 3u));
+	assert(context == event_data && (id < 2 || id == 2 || id == 12 || id == 14 || id == 15) && length == (id ? 4u : 3u));
+	if (id == 14) { power_events++; memcpy(power_event, data, 4); return; }   /* TX power: ours (1) or the AP's (0) */
 	if (id == 15) { distance_events++; memcpy(distance_event, data, 4); return; }   /* the distance, pushed */
 	last_event_id = id; memset(last_event, 0, 4); memcpy(last_event, data, length);
 	if (id == 2) { channel_events++; memcpy(channel_event, data, 4); }
@@ -437,6 +441,20 @@ static void open8030_linked_tests(void)
 	uint8_t power_request[4] = {0x26, 0x21, 0, 0};
 	ap_command(8, 1, power_request, 4); frame_header(); frame_header();
 	assert((*reg(0x0a110a00) & 0xffff) == 0x0da3 && ((*reg(0x0a110b00) >> 18) & 7) == 2);
+	/* The AP's TX power announcement (command 9; command 8 sub-type 13 from
+	 * an AP built in between): the AP's power (event 14, byte 1 = 0 the
+	 * peer's), never a frame switch. 26 dBm is 0x1ad, whose (byte >> 4) & 7 a
+	 * ground taking command 8 as the frame mode alone read as mode 2. */
+	{
+		const uint8_t p26[4] = {0xad, 0x01, 0, 0}, p25[4] = {0x9d, 0x01, 0, 0};
+		const unsigned events = power_events;
+		ap_command(AR_PHY_PWR_ANNOUNCE, 1, p26, 4); frame_header(); frame_header();
+		assert((*reg(0x0a110a00) & 0xffff) == 0x0da3 && ((*reg(0x0a110b00) >> 18) & 7) == 2);
+		assert(power_events == events + 1 && power_event[1] == 0 && power_event[2] == 26);
+		ap_command(8, 1, p25, 4); frame_header(); frame_header();
+		assert((*reg(0x0a110a00) & 0xffff) == 0x0da3 && ((*reg(0x0a110b00) >> 18) & 7) == 2);
+		assert(power_events == events + 2 && power_event[1] == 0 && power_event[2] == 25 && power_event[3] == 26);
+	}
 
 	/* A frame change must not reset an RX producer whose DMA completion
 	 * has not arrived. The pending change applies after ownership retires. */
@@ -1778,7 +1796,8 @@ int main(void)
 		assert(ar_rf_host_ap_time() - time_before <= 21);
 		clock[2] = 6; receive_sync(clock, 1); /* Correct check, wrong length. */
 		assert(ar_rf_host_ap_time() - time_before <= 21);
-		/* The original has no command9 callback, including shared expiry.
+		/* The original has no command9 callback, including shared expiry
+		 * (Open8030 takes command 9 only as its 4-byte power announcement).
 		 * A command0 wildcard length7 also safely replaces an armed cache. */
 		unsigned dispatched_before = ar_rf_traffic_information()->commands[9].dispatched;
 		uint8_t no_callback[7] = {0,0x29,0,0,0,0,0};
@@ -2449,6 +2468,29 @@ int main(void)
 	*reg(0xe0801164)|=1; ar_rf_poll(); assert(writes==before);
 	assert(ar_rf_probe() == -110); /* Dead OTP does not hang or claim completion. */
 	assert(ar_rf_information()->phase == AR_RF_OFF);
+	/* The link policy (ar_link_policy.h): out of range refused whole. */
+	{
+		struct ar_link_policy l = AR_LINK_POLICY_DEFAULTS;
+		assert(!ar_rf_set_link_policy(&l));
+		l.wide_max_mcs = 0; assert(ar_rf_set_link_policy(&l) == -22); l.wide_max_mcs = 12;
+		l.mcs8_snr_40[0] = 3000; assert(ar_rf_set_link_policy(&l) == -22); l.mcs8_snr_40[0] = 1805;
+		l.narrow_snr_40_hold = 4000; assert(ar_rf_set_link_policy(&l) == -22); l.narrow_snr_40_hold = 1433;
+		l.error_frames = 4; assert(ar_rf_set_link_policy(&l) == -22); l.error_frames = 256;
+		l.error_rule = 0; assert(!ar_rf_set_link_policy(&l));
+		assert(ar_rf_set_link_policy(NULL) == -22);
+		/* The host picks a profile live; out of the table refused. */
+		struct ar_link_profiles t = {.count = 3, .current = 1};
+		for (unsigned i = 0; i < 3; i++) { t.profile[i] = (struct ar_link_policy)AR_LINK_POLICY_DEFAULTS; }
+		t.profile[0].error_count = 3; t.profile[2].error_rule = 0; t.profile[2].wide_max_mcs = 12;
+		assert(!ar_rf_set_link_profiles(&t));
+		uint8_t r[2];
+		assert(!ar_rf_host_link_profile(NULL, 0, r) && r[0] == 1 && r[1] == 3);
+		assert(!ar_rf_host_link_profile((const uint8_t[]){2}, 1, r) && r[0] == 2);
+		assert(ar_rf_host_link_profile((const uint8_t[]){3}, 1, r) == -22);
+		assert(!ar_rf_host_link_profile(NULL, 0, r) && r[0] == 2 && r[1] == 3);
+		assert(ar_rf_host_link_profile((const uint8_t[]){0, 0}, 2, r) == -22);
+		t.current = 3; assert(ar_rf_set_link_profiles(&t) == -22);
+	}
 	puts("synthetic RF peripheral contracts passed");
 	return 0;
 }

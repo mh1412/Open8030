@@ -495,6 +495,17 @@ void ar_rf_set_hop_config(const struct ar_hop_config *hop);
  * narrowest and widest code (2..5), the internal MCS it narrows at or below
  * and widens above. A zero max keeps 5 to 20 MHz. */
 void ar_rf_set_bandwidth_policy(unsigned automatic, unsigned min, unsigned max, unsigned narrow_mcs, unsigned widen_mcs);
+/* The ground's errored-frame rule and 40 MHz limits (ar_link_policy.h); -22
+ * and nothing changed for values out of range. */
+struct ar_link_policy;
+int ar_rf_set_link_policy(const struct ar_link_policy *policy);
+/* Every profile of the configuration, the current one applied. */
+struct ar_link_profiles;
+int ar_rf_set_link_profiles(const struct ar_link_profiles *profiles);
+/* AR_REQ_RF_LINK_PROFILE: one byte, the profile to use from now on (no
+ * restart; a row barred under the old rule is free again if the new one has
+ * no bar); none, a read. reply: the profile in use and how many there are. */
+int ar_rf_host_link_profile(const uint8_t *payload, size_t length, uint8_t reply[2]);
 #endif
 
 int ar_rf_listener_state(uint32_t output[8]);

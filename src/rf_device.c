@@ -62,6 +62,10 @@ static uint32_t receive_metadata;
 static struct { uint32_t length, user, metadata; } receive_queue[4];
 static uint64_t receive_started;
 static struct ar_phy_control phy_control;
+/* The PHY commands handed to sync_dispatch/phy_dispatch: stock's 1-6 and 8,
+ * and 9 for Open8030's TX power announcement (ar_pwr_auto.h). Without bit 9
+ * the announcement was checked, then dropped. */
+#define PHY_CALLBACKS (0x17eu | 1u << AR_PHY_PWR_ANNOUNCE)
 static uint32_t receive_milliseconds, receive_iterations;
 static unsigned receive_operation;
 static unsigned listener_capture, listener_follow;
@@ -417,7 +421,10 @@ static struct ar_width_config bw_policy = {.min = 2, .max = 4, .narrow_mcs = 5, 
  * any SNR on the bench (sweep with 0xbac clear, 2026-10-27: MCS 10 2.2 and
  * MCS 11 23 blocks per 100 frames, MCS 8 and under ~0), a frame or more of
  * latency each. The host's ceiling holds under it. */
-#define CEILING_40 (8u + 2u)   /* internal = stock + 2 */
+/* The configuration's dev.mcs.slot.open8030 block (ar_link_policy.h): the
+ * values below are its defaults. */
+static struct ar_link_policy link_policy = AR_LINK_POLICY_DEFAULTS;
+#define CEILING_40 ((unsigned)link_policy.wide_max_mcs)   /* internal = stock + 2 */
 static unsigned host_ceiling;   /* internal MCS the host asked for (0: none) */
 /* Wider to 40 MHz wanted from over CEILING_40: its cap first, on the width the
  * link is on, and the switch once the AP sends under it. Widened at MCS 11
@@ -434,8 +441,6 @@ static uint32_t bw_precap_ms;
  * values (no data). */
 #define MCS_ROW_8 (8u + 2u)    /* internal */
 #define MCS_ROW_10 (10u + 2u)
-#define WIDE_DOWN 1805u        /* 36 x 10^1.7 */
-#define WIDE_UP 2550u          /* 36 x 10^1.85 */
 static uint16_t row_own[2][2];   /* MCS 8 / 10 rows' own down, up (0: not seen) */
 static void mcs_rows_for_width(void)
 {
@@ -443,11 +448,13 @@ static void mcs_rows_for_width(void)
 		struct ar_dev_mcs_row *row = &dev_mcs.config.rows[i];
 		const unsigned k = row->mcs == MCS_ROW_8 ? 0 : row->mcs == MCS_ROW_10 ? 1 : 2;
 		if (k > 1) { continue; }
-		if (row->snr_down != WIDE_DOWN || row->snr_up != WIDE_UP) { row_own[k][0] = row->snr_down; row_own[k][1] = row->snr_up; }
+		/* 40 MHz's values (MCS 8 at 40, MCS 10 at 20 with 40 allowed). */
+		const uint16_t *wide_snr = k == 0 ? link_policy.mcs8_snr_40 : link_policy.mcs10_snr_20;
+		if (row->snr_down != wide_snr[0] || row->snr_up != wide_snr[1]) { row_own[k][0] = row->snr_down; row_own[k][1] = row->snr_up; }
 		/* MCS 10's at 20 MHz only with 40 allowed: with Max Bandwidth 20 the
 		 * rows' own, as beta4 ran (16.1 / 17.1 dB). */
 		const int wide = k == 0 ? bw_code >= 5 : bw_code == 4 && bw_policy.max >= 5;
-		if (wide) { row->snr_down = WIDE_DOWN; row->snr_up = WIDE_UP; }
+		if (wide) { row->snr_down = wide_snr[0]; row->snr_up = wide_snr[1]; }
 		else if (row_own[k][0]) { row->snr_down = row_own[k][0]; row->snr_up = row_own[k][1]; }
 	}
 }
@@ -1551,10 +1558,21 @@ void ar_rf_power_events(void)
 static void sync_apply(void)
 {
 	const uint8_t *control = sync_info.last_control;
+	/* Stock's own command 9 (empty) has no handler, as in the original: only
+	 * Open8030's 4-byte announcement is taken (PHY_CALLBACKS). */
+	if ((control[1] & 15) == AR_PHY_PWR_ANNOUNCE && ((control[2] >> 1) & 7) != 4) { return; }
 	if (receive_operation >= 71) { traffic_info.commands[control[1] & 15].dispatched++; }
 	if (receive_operation >= 72 && (control[1] & 15) == 3) { sync_tx_mcs(control); return; }
 	if (receive_operation >= 72 && (control[1] & 15) == 5) { sync_bandwidth(control); return; }
 	if (receive_operation >= 72 && (control[1] & 15) == 4) { sync_channel(control); return; }
+	if (receive_operation >= 72 && (control[1] & 15) == AR_PHY_PWR_ANNOUNCE) {
+		/* The AP's TX power (ar_pwr_auto.h); anything else on it is left. */
+		uint8_t dbm;
+		uint32_t word = control[3] | (uint32_t)control[4] << 8 | (uint32_t)control[5] << 16 | (uint32_t)control[6] << 24;
+		if (!ar_pwr_auto_parse_announce(word, &dbm)) { dev_peer_power(dbm); }
+		else { sync_info.unsupported++; }
+		return;
+	}
 	if (receive_operation >= 72 && (control[1] & 15) == 8) {
 		/* The sync message: sub-type 0 the frame mode; others (6, a power
 		 * request from an AP, which this DEV does not take) are no frame. */
@@ -1690,7 +1708,7 @@ static void sync_receive(const uint8_t control[7])
 	struct ar_phy_receive receive = {.slot=receiver.assigned_slot,.dev_state=receiver.dev_state};
 	memcpy(receive.mac,dev_config.local,4);
 	phy_control.role = 1; phy_control.mode = dev_config.mode;
-	phy_control.frame_us = receiver.search_frame_us; phy_control.callbacks = 0x17e;
+	phy_control.frame_us = receiver.search_frame_us; phy_control.callbacks = PHY_CALLBACKS;
 	if (ar_phy_receive_process(&phy_control,&receive,&sync_ops,(void *)control)) {
 		sync_info.rejected++; return;
 	}
@@ -2339,7 +2357,7 @@ static const struct ar_phy_control_ops phy_ops = {
 static void phy_configure(void)
 {
 	phy_control.role = 1; phy_control.mode = dev_config.mode;
-	phy_control.wake = mcs_sync_mmio; phy_control.callbacks = 0x17e;
+	phy_control.wake = mcs_sync_mmio; phy_control.callbacks = PHY_CALLBACKS;
 	phy_control.frame_us = receiver.search_frame_us;
 }
 static struct ar_dev_mcs *dev_mcs_context(void)
@@ -3561,7 +3579,7 @@ static void ap_configure_radio(uint64_t pll, uint32_t frequency)
 	/* PHY control as the AP sends it. "wake" pauses ranging (0xd30[23:16])
 	 * while a command is queued: ranging shares the header field, so without
 	 * it the block never goes on air (grounds see ranging bytes instead). */
-	phy_control.role = 0; phy_control.mode = 0; phy_control.wake = 1; phy_control.callbacks = 0x17e;
+	phy_control.role = 0; phy_control.mode = 0; phy_control.wake = 1; phy_control.callbacks = PHY_CALLBACKS;
 	field(0x8000201, 0);                 /* the AP transmits from the start */
 	ap_tx_next = 0; ap_mac_sequence = 0;
 	memset(&ap_info, 0, sizeof ap_info); ap_info.version = 1;
@@ -3862,7 +3880,7 @@ static void ap_poll(void)
 	if (ap_pwr_announce && ap_link.state == AR_AP_CONNECTED && power_level[8] != 0xff) {
 		uint32_t word = ar_pwr_auto_announce_word(power_level[8]);
 		const uint8_t bytes[4] = {(uint8_t)word, (uint8_t)(word >> 8), 0, 0};
-		if (!ar_phy_control_enqueue(&phy_control, 8, 5, bytes, 4, &phy_ops, NULL)) { ap_pwr_announce = 0; ap_info.phy_sent++; }
+		if (!ar_phy_control_enqueue(&phy_control, AR_PHY_PWR_ANNOUNCE, 5, bytes, 4, &phy_ops, NULL)) { ap_pwr_announce = 0; ap_info.phy_sent++; }
 	}
 	/* The host's channel its SET 6 could not send (block busy): the same. */
 	if (ap_chan_host_pending && ap_link.state == AR_AP_CONNECTED && !ap_chan_hop &&
@@ -4466,6 +4484,8 @@ static int configure_monitor(uint32_t frequency, uint32_t milliseconds, uint8_t 
 		ar_dev_retx_init(&dev_retx, operation >= 61 ? channels[29] : 0);
 		if (operation >= 67) {
 			(void)ar_dev_mcs_init(&dev_mcs, &policy);
+			(void)ar_dev_mcs_set_error_rule(&dev_mcs, link_policy.error_rule, link_policy.error_frames,
+				link_policy.error_count, link_policy.error_hold_ms, link_policy.error_hold_max_ms);
 			bw_policy_rows();
 			/* An AP's own policy is the ground's uplink one; its channel
 			 * mode starts as the configuration's channel.mode. */
@@ -5073,7 +5093,7 @@ void ar_rf_poll(void)
 				 * one the search was configured with: command 7's lead on
 				 * the AP time was off by up to a millisecond after a switch,
 				 * and the host's AP-clock figures with it. */
-				phy_control.callbacks = 0x17e; phy_control.frame_us = ap_frame_us;
+				phy_control.callbacks = PHY_CALLBACKS; phy_control.frame_us = ap_frame_us;
 				/* The frame stamp (when the channel is free): the AP's time at
 				 * the IRQ 5 before this block's header. */
 				phy_control.stamp_us = ar_frame_stamp_value(&fstamp); phy_control.stamp_period_ms = 100;
@@ -5842,6 +5862,45 @@ static void bw_policy_rows(void)
  * Every switch, 40 MHz included, waits for the frame both ends move on
  * (bw_at_sweep): across 40 MHz the frame itself changes with the width. */
 #define BW_WIDEST 5u
+/* The configuration's profiles (ar_link_policy.h); the host picks one with
+ * AR_REQ_RF_LINK_PROFILE. */
+static struct ar_link_profiles link_profiles;
+int ar_rf_set_link_profiles(const struct ar_link_profiles *profiles)
+{
+	if (!profiles || !profiles->count || profiles->count > AR_LINK_PROFILES || profiles->current >= profiles->count) { return -22; }
+	int error = ar_rf_set_link_policy(&profiles->profile[profiles->current]);
+	if (!error) { link_profiles = *profiles; }
+	return error;
+}
+int ar_rf_host_link_profile(const uint8_t *payload, size_t length, uint8_t reply[2])
+{
+	if (reply) { reply[0] = link_profiles.current; reply[1] = link_profiles.count; }
+	if (!length) { return 0; }
+	if (!payload || length != 1 || payload[0] >= link_profiles.count) { return -22; }
+	int error = ar_rf_set_link_policy(&link_profiles.profile[payload[0]]);
+	if (!error) { link_profiles.current = payload[0]; if (reply) { reply[0] = payload[0]; } }
+	return error;
+}
+int ar_rf_set_link_policy(const struct ar_link_policy *policy)
+{
+	if (!policy || policy->wide_max_mcs < 1 || policy->wide_max_mcs > 15 ||
+	    policy->mcs8_snr_40[0] > policy->mcs8_snr_40[1] || policy->mcs10_snr_20[0] > policy->mcs10_snr_20[1] ||
+	    policy->narrow_snr_40 > policy->widen_snr_40 || policy->narrow_snr_40_hold > policy->narrow_snr_40) { return -22; }
+	if (ar_dev_mcs_set_error_rule(&dev_mcs, policy->error_rule, policy->error_frames, policy->error_count,
+	    policy->error_hold_ms, policy->error_hold_max_ms)) { return -22; }
+	/* The rows hold the old 40 MHz values while at 40: their own come back
+	 * from row_own, the new ones at apply_ceiling's width pass below. */
+	for (unsigned i = 0; i < dev_mcs.config.count && i < AR_DEV_MCS_ROWS; i++) {
+		struct ar_dev_mcs_row *row = &dev_mcs.config.rows[i];
+		const unsigned k = row->mcs == MCS_ROW_8 ? 0 : row->mcs == MCS_ROW_10 ? 1 : 2;
+		if (k < 2 && row_own[k][0]) { row->snr_down = row_own[k][0]; row->snr_up = row_own[k][1]; }
+	}
+	link_policy = *policy;
+	bw_policy.narrow_snr_40 = policy->narrow_snr_40; bw_policy.widen_snr_40 = policy->widen_snr_40;
+	bw_policy.narrow_snr_40_hold = policy->narrow_snr_40_hold; bw_policy.hold_40_ms = policy->hold_40_ms;
+	apply_ceiling();
+	return 0;
+}
 void ar_rf_set_bandwidth_policy(unsigned automatic, unsigned min, unsigned max, unsigned narrow_mcs, unsigned widen_mcs)
 {
 	if (max < 2 || max > 5 || min < 2 || min > max) { return; }

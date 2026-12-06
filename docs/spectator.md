@@ -52,7 +52,7 @@ authentication or sufficient proof that a payload belongs to the desired AP.
 
 ## Host capability and lifecycle API
 
-Read-only request `0x0c5a0037`, empty input, returns 28 bytes:
+Read-only request `0x0c5a0040`, empty input, returns 28 bytes:
 `LST1`, little-endian API revision (2), bandwidth-code bitmap (bit 5: 40 MHz),
 then four little-endian counters: DEV state, TX packets, preencode operations,
 and sync ACKs submitted. Nonempty input or a request error status is rejected.
@@ -77,7 +77,7 @@ Their countdown schedules an RX-only retune, deferred over pending receive DMA.
 The handler never calls normal sync/admission callbacks, never alters TX PLL or
 identity, and preserves TX hold. LST1 keeps its fixed-channel behavior.
 
-Read-only request `0x0c5a0038` returns eight LE32 words: following active,
+Read-only request `0x0c5a0041` returns eight LE32 words: following active,
 current frequency kHz, bandwidth code, completed hops, completed width changes,
 rejected controls, pending command, and channel count. Empty input is required.
 Kestrel uses this state for live UI reporting and rearming the last followed
