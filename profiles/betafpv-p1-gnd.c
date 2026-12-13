@@ -1,4 +1,5 @@
-/* BETAFPV P1 goggles, SDIO receiver (DEV baseline).
+/* BETAFPV P1 ground units (VR04 goggles, VR04 Pro, Nano VRX, VRX), SDIO
+ * receiver (DEV baseline): stock ships them one radio image.
  * Recovered from stock bb_demo_gnd_d.img, SDK 1.0.36.rel (2025-11-10).
  * Hardware configuration data; no vendor executable code or unit calibration.
  * Experimental: offline build only, radio hardware validation pending.

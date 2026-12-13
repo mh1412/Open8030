@@ -12,7 +12,7 @@ does not establish compatibility between products, transports or revisions.
 | `ascent-vrx.c` | Regular Ascent VRX, SDIO DEV; matched v0.2.0 bench profile |
 | `ascent-lite.c` | Upstream Lite profile, SDIO AP |
 | `ascent-lite-plus.c` | Upstream Lite Plus profile, SDIO AP |
-| `betafpv-p1-goggle.c` | BETAFPV P1 goggles, SDIO DEV; fpvOS RAM-boot reception and live-video tested |
+| `betafpv-p1-gnd.c` | BETAFPV P1 ground units (VR04 goggles, VR04 Pro, Nano VRX, VRX), SDIO DEV; fpvOS RAM-boot reception and live-video tested |
 | `betafpv-p1-air.c` | BETAFPV P1 Air Unit, stock 1.0.44, SDIO AP; profile only, transport integration pending |
 | `ascent-vrx-pro.c` | Upstream VRX Pro profile, USB DEV |
 | `skyzone-steadydigital.c` | Skyzone SteadyDigital receiver, SDIO DEV (`-DAR_FACTORY_OPTIONAL`); fpvOS NAND image, bind and live video tested |
@@ -118,7 +118,8 @@ No P1 loader is provided by this repository.
 
 ## BETAFPV P1 goggles
 
-`betafpv-p1-goggle.c` is a separate receiver profile recovered from the goggles'
+`betafpv-p1-gnd.c` (named `betafpv-p1-goggle.c` until it served every P1
+ground unit) is a separate receiver profile recovered from the goggles'
 stock `bb_demo_gnd_d.img`. The host reports SDK `1.0.36.rel`, built 2025-11-10;
 this identifies the inspected source, not a confirmed retail firmware version.
 It contains 704 register-default records, 20 pin records, 25 FCH keys and
@@ -155,10 +156,10 @@ The profile uses shared SFDP discovery with no unverified JEDEC fallback table.
 Offline build:
 
 ```sh
-./open8030 image --profile profiles/betafpv-p1-goggle.c \
+./open8030 image --profile profiles/betafpv-p1-gnd.c \
   --cflags='-DAR_PINS_BEFORE_FACTORY -DAR_FACTORY_OPTIONAL' \
-  --output .local/open8030-p1-goggle.img \
-  --build-dir .local/build-p1-goggle
+  --output .local/open8030-p1-gnd.img \
+  --build-dir .local/build-p1-gnd
 ```
 
 No `AR_ROLE_AP` flag is used for this DEV baseline. The inspected stock base
@@ -175,3 +176,19 @@ It passed startup, association to a P1 Air, ten control acknowledgements and
 validates that integrated build, not the standalone offline command above.
 Radio loss counters were nonzero; range, all RF modes, persistent pairing
 and operation without inherited stock initialization remain unqualified.
+
+## BETAFPV P1 ground units
+
+Stock 2.0.6-2.1.4 ships one radio image, `bb_demo_gnd.img` (SHA-256
+`372529a68b4d2847cec4f3de86316dd21cc641a2a8994226417d09860ab36e8c`, the
+SteadyDigital's generation), and one `bb_config_gnd.json` on every P1 ground
+unit: the VR04 goggles, the VR04 Pro, the Nano VRX and the VRX. So
+`betafpv-p1-gnd.c` serves them all; a separate Nano VRX profile recovered
+from that image was the same 20 bank/pin/mux triples and FCH keys with the
+shared register defaults, and was removed unused.
+
+That host config names board `c401` with `1TX`, which the image's board init
+maps to type 4; the SteadyDigital's `c401_pro` + `2TX_STBC` is type 5. The two
+pin lists differ in one record: C4 is a GPIO (function 0x26) on type 4, where
+type 5 has function 0x49, and stock also drives C4 low as an output, which a
+pin record cannot express.
