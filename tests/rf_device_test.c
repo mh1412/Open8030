@@ -377,6 +377,7 @@ static void open8030_linked_tests(void)
 
 	/* AP command 5: the AP changes the broadcast width (code in bits 7:5). */
 	uint8_t width[3] = {0, 4 << 5, 0};
+	uint8_t quality_req = 8, quality[216];
 	{
 		unsigned samples = ar_rf_mcs_information()->samples;
 		uint32_t fbc = *reg(0x0a110fbc), errors = *reg(0x0a110f28);
@@ -391,10 +392,15 @@ static void open8030_linked_tests(void)
 		assert(ar_rf_mcs_information()->samples == samples);
 		*reg(0x0a110fbc) = fbc; *reg(0x0a110f28) = errors;
 	}
+	/* The old average is still valid until the hardware actually retunes. */
+	assert(!ar_rf_host_link_info(&quality_req, 1, quality) && quality[16] == 2);
 	ap_command(5, 1, width, 3);
 	/* ... applied at the frame's IRQ 5, as the AP does. */
 	irq(5);
 	assert(((*reg(0x0a1109e0) >> 8) & 7) == 4 && bandwidth_events && bandwidth_event[2] == 4);
+	assert(ar_rf_host_link_info(&quality_req, 1, quality) == -1);
+	const struct ar_rf_frame_info *old_frame = ar_rf_frame_information();
+	assert(((old_frame->q_word[0] >> 28) & 7) == 4); /* valid, original 5 MHz tag */
 	uint8_t accepted_width[3] = {0, 1, 4};
 	assert(!ar_rf_host_bandwidth(accepted_width, sizeof accepted_width));
 	/* Width-transition errors must not initiate a coding change while the
@@ -404,12 +410,23 @@ static void open8030_linked_tests(void)
 		unsigned requests = ar_rf_mcs_information()->requests;
 		uint32_t fbc = *reg(0x0a110fbc), errors = *reg(0x0a110f28);
 		*reg(0x0a110fbc) = 8u << 20; *reg(0x0a110f28) = 1;
+		uint32_t old_snr = *reg(0x0a110ee0);
+		*reg(0x0a110ee0) = 1200;
 		for (unsigned i = 0; i < 8; i++) {
 			ticks += 40000; frame_header(); irq(12);
+			assert(!ar_rf_host_link_info(&quality_req, 1, quality) && quality[16] == 4);
+			assert((quality[0] | (quality[1] << 8)) == 1200);
 		}
 		assert(ar_rf_mcs_information()->samples == samples);
 		assert(ar_rf_mcs_information()->requests == requests);
-		ticks += 501 * 40000ull; frame_header(); irq(12);
+		/* An expired sample must not reappear when one fresh sample arrives. */
+		ticks += 501 * 40000ull;
+		assert(ar_rf_host_link_info(&quality_req, 1, quality) == -1);
+		*reg(0x0a110ee0) = 1440;
+		frame_header(); irq(12);
+		assert(!ar_rf_host_link_info(&quality_req, 1, quality));
+		assert((quality[0] | (quality[1] << 8)) == 1440);
+		*reg(0x0a110ee0) = old_snr;
 		assert(ar_rf_mcs_information()->samples == samples + 1);
 		*reg(0x0a110fbc) = fbc; *reg(0x0a110f28) = errors;
 	}

@@ -340,6 +340,13 @@ static struct quality_sample quality_ring[8];
 static uint32_t fq_word[256], fq_newest;
 static uint8_t fq_have;
 static unsigned quality_head, quality_count;
+/* Only host reports. Keep rate control, power history and frame numbering intact. */
+static void reset_rx_reports(void)
+{
+	quality_head = quality_count = 0;
+	if (fq_have) { memset(fq_word, 0, sizeof fq_word); }
+	fq_have = 0;
+}
 static struct ar_rf_phy_trace phy_trace;
 static uint32_t phy_poll_tick;
 const struct ar_rf_phy_trace *ar_rf_phy_trace_information(void) { return &phy_trace; }
@@ -878,6 +885,7 @@ static void apply_bandwidth(unsigned code, unsigned aligned)
 	sync_info.reserved[3] = read32(BB + 0x970);
 	sync_info.reserved[4] = (read32(BB + 0xa00) & 0xffff) | read32(BB + 0x984) << 16;
 	sync_info.reserved[5] = (read32(BB + 0x980) & 0xffff) | (read32(BB + 0x9e0) & 0xffff) << 16;
+	if (previous != code) { quality_head = quality_count = 0; } /* q_word retains its width tag. */
 	bw_code = code; bw_info.applied++;
 	apply_ceiling();                       /* MCS 8 at most at 40 MHz */
 	receiver.search_frame_us = dev_frame_microseconds();
@@ -968,6 +976,7 @@ static int retune_user(unsigned index, unsigned user, unsigned direction)
 		(void)ar_command_update(&command_program,1,user,direction,3,frequency,0);
 	}
 	if (direction) {
+		if (receiver.frequency_khz != frequency) { reset_rx_reports(); }
 		field(0xa900010, frequency / 2000);
 		receiver.channel_index = index; dev_config.receive_channel = index;
 		receiver.frequency_khz = frequency; receiver.channels[index].visits++;
@@ -2561,6 +2570,7 @@ static void dev_invalidate(void)
 	if (receive_operation >= 67) { dev_mcs_apply(ar_dev_mcs_connect(dev_mcs_context(), 0)); }
 	ar_pwr_auto_reset(pwr_auto_context());
 	dev_peer_power(0);
+	reset_rx_reports();
 	ar_frame_stamp_reset(&fstamp); retry_link = 0;
 	field(0x8000201, 1); field(0xcf41501, 0);
 	link_event(0, receiver.dev_state);
@@ -2734,6 +2744,7 @@ static void dev_observe_lock(const struct ar_dev_control *control)
 	}
 	if (receive_operation >= 67) { dev_mcs_apply(ar_dev_mcs_connect(dev_mcs_context(), 1)); }
 	ar_pwr_auto_reset(pwr_auto_context());
+	reset_rx_reports();
 	ar_frame_stamp_reset(&fstamp); retry_link = 0;
 }
 
@@ -4550,7 +4561,7 @@ static int configure_monitor(uint32_t frequency, uint32_t milliseconds, uint8_t 
 		field(0x9e41801, 0); field(0xcfc1701, 0); field(0xbf80701, 0);
 	}
 	memset(&dev_cmd, 0, sizeof dev_cmd);
-	quality_head = quality_count = chain_snr_fresh = 0;
+	reset_rx_reports(); chain_snr_fresh = 0;
 	phy_last_invalid = phy_last_mac_invalid = 0;
 	/* Operations 41/42 below program the configured 5 MHz receive profile. */
 	bw_code = 2; bw_state = 0; bw_request_pending = 0; bw_settle_step = 0; bw_at_sweep = 0;
@@ -6198,16 +6209,18 @@ int ar_rf_host_link_info(const uint8_t *in, size_t length, uint8_t out[216])
 	if (!in || length < 1) { return -22; }
 	memset(out, 0, 216);
 	if (!dev_active || !quality_count) { return -1; }
-	uint32_t newest = quality_ring[(quality_head + 7) & 7].ms, now = (uint32_t)(elapsed_ticks() / 40000);
-	if (now - newest > 200) { return -1; }
-	uint32_t snr = 0, ga = 0, gb = 0, bad = 0;
+	uint32_t now = (uint32_t)(elapsed_ticks() / 40000);
+	uint32_t snr = 0, ga = 0, gb = 0, bad = 0, count = 0;
 	for (unsigned i = 0; i < quality_count; i++) {
+		if (now - quality_ring[i].ms > 200) { continue; }
+		count++;
 		snr += quality_ring[i].snr; ga += quality_ring[i].gain_a; gb += quality_ring[i].gain_b; bad += quality_ring[i].errored;
 	}
-	uint16_t avg = (uint16_t)(snr / quality_count), ratio = (uint16_t)(bad * 10000 / quality_count);
+	if (!count) { return -1; }
+	uint16_t avg = (uint16_t)(snr / count), ratio = (uint16_t)(bad * 10000 / count);
 	out[0] = (uint8_t)avg; out[1] = avg >> 8;
 	out[2] = (uint8_t)ratio; out[3] = ratio >> 8; out[4] = (uint8_t)ratio; out[5] = ratio >> 8;
-	out[6] = (uint8_t)(ga / quality_count); out[7] = (uint8_t)(gb / quality_count);
+	out[6] = (uint8_t)(ga / count); out[7] = (uint8_t)(gb / count);
 	out[8] = (uint8_t)(receiver.dev_state == 2 ? tx_mcs_info.current : 25);
 	out[9] = (uint8_t)dev_transmit_channel;
 	out[10] = power_level[0] != 0xff ? power_level[0] : 0;
